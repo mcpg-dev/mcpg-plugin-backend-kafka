@@ -21,6 +21,7 @@
 //! clean.
 
 pub mod client_registry;
+pub mod reply_router;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
@@ -273,7 +274,6 @@ fn build_kafka_bundle(
 ) -> anyhow::Result<KafkaClientBundle> {
     use anyhow::Context;
     use rdkafka::config::ClientConfig;
-    use rdkafka::consumer::StreamConsumer;
     use rdkafka::producer::FutureProducer;
 
     let mut producer_cfg = ClientConfig::new();
@@ -296,12 +296,14 @@ fn build_kafka_bundle(
         .create()
         .context("failed to create Kafka producer")?;
 
+    // The reply consumer is assigned its partitions by hand and starts at
+    // explicit offsets, so `group.id` only names the client to the broker:
+    // it joins no group and commits nothing.
     let mut consumer_cfg = ClientConfig::new();
     consumer_cfg
         .set("bootstrap.servers", bootstrap_servers)
         .set("group.id", group_id)
-        .set("auto.offset.reset", "latest")
-        .set("enable.auto.commit", "true");
+        .set("enable.auto.commit", "false");
     if let Some(p) = security_protocol {
         consumer_cfg.set("security.protocol", p);
     }
@@ -314,13 +316,9 @@ fn build_kafka_bundle(
     if let Some(p) = sasl_password {
         consumer_cfg.set("sasl.password", p);
     }
-    let consumer: StreamConsumer = consumer_cfg
-        .create()
-        .context("failed to create Kafka consumer")?;
-
     Ok(KafkaClientBundle {
         producer,
-        consumer: Arc::new(consumer),
+        replies: reply_router::ReplyRouter::new(&consumer_cfg),
     })
 }
 
@@ -628,9 +626,7 @@ impl KafkaBackendPlugin {
         backend_name: &str,
         request: BackendRequest,
     ) -> Result<BackendResponse, BackendError> {
-        use rdkafka::Message;
-        use rdkafka::consumer::Consumer;
-        use rdkafka::message::{Header, Headers, OwnedHeaders};
+        use rdkafka::message::{Header, OwnedHeaders};
         use rdkafka::producer::FutureRecord;
 
         let profile = {
@@ -647,7 +643,7 @@ impl KafkaBackendPlugin {
         // short-circuit to the constructor-provided shared bundle;
         // dynamic-cred profiles ask the host to resolve the
         // `${cred://…}` tokens and look up / build a (producer,
-        // consumer) pair from the registry keyed on the
+        // reply reader) pair from the registry keyed on the
         // resolved-credential digest.
         let bundle: Arc<KafkaClientBundle> = if profile.has_cred_refs {
             resolve_bundle_for_call(&profile, &request, backend_name).await?
@@ -655,14 +651,8 @@ impl KafkaBackendPlugin {
             Arc::clone(&profile.static_bundle)
         };
 
+        let deadline = tokio::time::Instant::now() + profile.timeout;
         let correlation_id = uuid::Uuid::new_v4().to_string();
-
-        bundle
-            .consumer
-            .subscribe(&[&profile.response_topic])
-            .map_err(|e| BackendError::Transport {
-                message: format!("subscribe to '{}' failed: {e}", profile.response_topic),
-            })?;
 
         let header_pairs = build_outbound_headers(&correlation_id, &request);
         let mut headers = OwnedHeaders::new();
@@ -677,72 +667,41 @@ impl KafkaBackendPlugin {
             .payload(request.payload.as_slice())
             .headers(headers);
 
-        bundle
-            .producer
-            .send(
-                record,
-                rdkafka::util::Timeout::After(Duration::from_secs(5)),
+        let produce = async {
+            bundle
+                .producer
+                .send(
+                    record,
+                    rdkafka::util::Timeout::After(Duration::from_secs(5)),
+                )
+                .await
+                .map(|_| ())
+                .map_err(|(err, _)| BackendError::Transport {
+                    message: format!("produce to '{}' failed: {err}", profile.request_topic),
+                })
+        };
+        let mut payload = bundle
+            .replies
+            .call(
+                &profile.response_topic,
+                &correlation_id,
+                deadline,
+                profile.timeout.as_millis() as u64,
+                produce,
             )
-            .await
-            .map_err(|(err, _)| BackendError::Transport {
-                message: format!("produce to '{}' failed: {err}", profile.request_topic),
-            })?;
+            .await?;
 
-        let deadline = tokio::time::Instant::now() + profile.timeout;
-        loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return Err(BackendError::Timeout {
-                    timeout_ms: profile.timeout.as_millis() as u64,
-                });
-            }
-
-            match tokio::time::timeout(remaining, bundle.consumer.recv()).await {
-                Ok(Ok(msg)) => {
-                    let matches = msg.headers().is_some_and(|headers| {
-                        (0..headers.count()).any(|i| {
-                            let h = headers.get(i);
-                            h.key == "correlation_id" && h.value == Some(correlation_id.as_bytes())
-                        })
-                    });
-                    if !matches {
-                        continue;
-                    }
-
-                    let body = msg.payload().unwrap_or(&[]);
-                    let truncated = body.len() > profile.max_response_bytes;
-                    let payload = if truncated {
-                        body[..profile.max_response_bytes].to_vec()
-                    } else {
-                        body.to_vec()
-                    };
-                    if truncated {
-                        warn!(
-                            backend = %backend_name,
-                            bytes = body.len(),
-                            max_bytes = profile.max_response_bytes,
-                            "Kafka response truncated"
-                        );
-                    }
-                    return Ok(BackendResponse { payload, truncated });
-                }
-                // librdkafka reconnects after a non-fatal error, such as one
-                // unreachable broker address; only the deadline ends the wait.
-                Ok(Err(rdkafka::error::KafkaError::MessageConsumption(code))) => {
-                    warn!(backend = %backend_name, error = %code, "Kafka consume error; waiting on");
-                }
-                Ok(Err(e)) => {
-                    return Err(BackendError::Transport {
-                        message: format!("Kafka consume: {e}"),
-                    });
-                }
-                Err(_) => {
-                    return Err(BackendError::Timeout {
-                        timeout_ms: profile.timeout.as_millis() as u64,
-                    });
-                }
-            }
+        let truncated = payload.len() > profile.max_response_bytes;
+        if truncated {
+            warn!(
+                backend = %backend_name,
+                bytes = payload.len(),
+                max_bytes = profile.max_response_bytes,
+                "Kafka response truncated"
+            );
+            payload.truncate(profile.max_response_bytes);
         }
+        Ok(BackendResponse { payload, truncated })
     }
 }
 

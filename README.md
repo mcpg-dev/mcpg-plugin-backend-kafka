@@ -16,12 +16,33 @@ the gateway refuses the plugin at boot, and it carries the
 
 ## What it does
 - Dispatches `kind: kafka` calls as a produce-then-consume round trip
-  correlated by a UUID `correlation_id` record header; non-matching
-  messages on the response topic are skipped, not consumed as replies.
+  correlated by a UUID `correlation_id` record header. One reader per
+  Kafka client reads every partition of each response topic and hands
+  each reply to the call that waits for its `correlation_id`, so calls in
+  flight together never take each other's replies. A record with an
+  unknown or missing `correlation_id` goes to no call; it is counted in
+  `mcpg_kafka_replies_dropped_total`.
+- Assigns the response topic's partitions, at their high watermark,
+  before the first request is produced, so a reply that comes back at
+  once is not missed. Every gateway replica reads every reply partition.
+- Waits up to 10 seconds for a response topic that is new or has a
+  partition without a leader, before it produces the request. A topic
+  that is still not ready then, also a name that does not exist, fails
+  the call with a transport error that gives the reason.
 - Returns the reply payload verbatim, capped at `max_response_bytes`,
   with the gateway's truncation flag set when the cap bites.
 - Fails the call with a timeout once `timeout_ms` elapses without a
-  correlated reply.
+  correlated reply. A short broker blip is waited through; when no
+  broker has been up for 10 seconds, or the reply reader stops on an
+  error, every waiting call fails at once with a transport error, and
+  the next call creates the reply consumer and its reader again. At most
+  4096 calls may wait on one Kafka client.
+- Creates the reply consumer at the first call, so a binding that is
+  never called holds no consumer.
+- Finds a partition added to a response topic at the next call that
+  rechecks the topic (at most once every 5 seconds) and reads it from
+  its beginning. A failed recheck is logged, and the known partitions
+  are still read.
 - Forwards the gateway's request headers (including W3C trace context)
   as record headers, and adds `idempotency-key` and
   `idempotency-scope-hash` when the gateway supplies an idempotency
@@ -76,7 +97,7 @@ Plugin-level `config:`:
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `bootstrap_servers` | string | `""` | Broker list shared by every Kafka binding in this gateway. |
-| `group_id` | string | `mcpg` | Consumer group used for the reply consumers. Not a per-binding field. |
+| `group_id` | string | `mcpg` | The `group.id` the reply consumers present to the broker. They take their partitions by manual assignment, so the group does not split replies between replicas and commits no offsets. Not a per-binding field. |
 
 Unknown fields are rejected, and a malformed `config:` block fails the
 plugin closed rather than silently falling back to defaults.
@@ -146,6 +167,10 @@ Each call records the `mcpg_kafka_binding_call_ms` histogram, labelled by
 `backend`, and increments `mcpg_kafka_binding_calls_total` with an
 `outcome` label of `ok` or `error`. Failures add a bounded `error_kind`
 label — `profile_not_found`, `transport`, `timeout`, or `invalid_spec`.
+`mcpg_kafka_replies_dropped_total` counts reply records that reached no
+call, with a `reason` label of `unknown_correlation_id` (a late reply
+after its call timed out, or a reply for another client) or
+`missing_correlation_id`.
 
 ## MCP surfaces & composition
 The binding is declared per capability under `mcp.capabilities.*`; the

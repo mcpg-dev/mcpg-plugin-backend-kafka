@@ -1,11 +1,9 @@
 //! Per-credential Kafka client cache.
 //!
-//! Each entry holds a `(FutureProducer, StreamConsumer)` bundle —
-//! Kafka SASL credentials are per-connection, so a per-caller
-//! credential set needs its own producer + consumer pair. The
-//! consumer's `group.id` is taken from the binding spec (so all
-//! callers share the same response-topic group) but the connection
-//! itself authenticates with the resolved credentials.
+//! Each entry holds a producer and a reply reader — Kafka SASL
+//! credentials are per-connection, so a per-caller credential set
+//! needs its own pair. The connection authenticates with the
+//! resolved credentials.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -13,8 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use rdkafka::consumer::StreamConsumer;
 use rdkafka::producer::FutureProducer;
+
+use crate::reply_router::ReplyRouter;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{debug, info};
@@ -46,13 +45,12 @@ pub fn digest_credential_bundle(pairs: &[(String, String)]) -> CredDigest {
     hasher.finalize().into()
 }
 
-/// Producer + consumer pair for a single credential digest. The
-/// consumer is wrapped in `Arc` so concurrent calls can hold it
-/// across awaits without owning it; the producer is `Clone` already
-/// (FutureProducer is internally `Arc`-based).
+/// Producer + reply reader for a single credential digest. Concurrent
+/// calls share both: the producer is internally `Arc`-based, and the
+/// router hands each reply to the call that waits for it.
 pub struct KafkaClientBundle {
     pub producer: FutureProducer,
-    pub consumer: Arc<StreamConsumer<rdkafka::consumer::DefaultConsumerContext>>,
+    pub replies: ReplyRouter,
 }
 
 struct ClientEntry {

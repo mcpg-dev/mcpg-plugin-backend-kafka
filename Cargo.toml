@@ -1,6 +1,6 @@
 [package]
 name = "mcpg-plugin-backend-kafka"
-version = "0.1.13"
+version = "0.1.14"
 license = "BUSL-1.1"
 edition = "2024"
 description = """
@@ -32,12 +32,15 @@ cdylib-export = []
 # SDK static-firstparty fast path (the gateway uses its own manual
 # FirstPartyRegistrar block today).
 static-firstparty = []
+# Gates tests/kafka_integration.rs (needs Docker) so plain `cargo test`
+# stays cheap. Run: `cargo test -p mcpg-plugin-backend-kafka --features integration-tests`.
+integration-tests = []
 
 [dependencies]
-mcpg-plugin-protocol = { git = "https://github.com/mcpg-dev/mcpg-plugin-protocol", tag = "v0.1.0-rc.26", version = "=0.1.0-rc.26" }
+mcpg-plugin-protocol = { git = "https://github.com/mcpg-dev/mcpg-plugin-protocol", tag = "v0.1.0-rc.28", version = "=0.1.0-rc.28" }
 # cdylib sync bridge: declare_plugin! macro, SyncBackendPlugin /
 # SyncWatchStrategyPlugin FFI traits, HostHandle + HostHandleBackendHost.
-mcpg-plugin-sdk = { git = "https://github.com/mcpg-dev/mcpg-plugin-sdk", tag = "v0.1.0-rc.33", version = "=0.1.0-rc.33" }
+mcpg-plugin-sdk = { git = "https://github.com/mcpg-dev/mcpg-plugin-sdk", tag = "v0.1.0-rc.36", version = "=0.1.0-rc.36" }
 anyhow = "1"
 async-trait = "0.1"
 blake3 = "1"
@@ -79,6 +82,9 @@ uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+# Docker-backed broker integration test. Dev-dep only.
+testcontainers = "0.27"
+
 
 # The SSL flavor is TARGET-CONDITIONAL — each arch gets the variant its
 # build lane can actually produce:
