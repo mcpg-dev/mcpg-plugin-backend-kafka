@@ -27,8 +27,10 @@ permissions:
 
 jobs:
   release:
-    uses: mcpg-dev/.github/.github/workflows/release.yml@main
+    # A reviewed commit of mcpg-dev/.github; the release pipeline moves it.
+    uses: mcpg-dev/.github/.github/workflows/release.yml@717fcf39af6a405312fffea7bbdfe11873b52c7b
     with:
       tier: plugin
       plugin_short: backend-kafka
-    secrets: inherit
+    secrets:
+      OSS_PLUGIN_SIGNING_KEY: ${{ secrets.OSS_PLUGIN_SIGNING_KEY }}
